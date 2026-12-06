@@ -1,2 +1,5 @@
 .direnv/
 .DS_Store
+skills/*-workspace/
+__pycache__/
+node_modules/
