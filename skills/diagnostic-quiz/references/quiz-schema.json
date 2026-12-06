@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Diagnostic Quiz Question Set",
+  "description": "理解度診断HTMLテスト（diagnostic-quiz）の入力JSONスキーマ",
+  "type": "object",
+  "required": ["title", "topics"],
+  "additionalProperties": false,
+  "properties": {
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "診断テストのタイトル"
+    },
+    "subtitle": {
+      "type": "string",
+      "description": "対象範囲や目安時間などの補足説明"
+    },
+    "source": {
+      "type": "string",
+      "description": "元になった資料名やテーマ"
+    },
+    "passingScore": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "default": 80,
+      "description": "習得済みとみなす正答率の目安（%）"
+    },
+    "topics": {
+      "type": "array",
+      "minItems": 1,
+      "description": "単元（トピック）ごとの問題グループ",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "questions"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "単元の一意ID（例: topic-1）"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "単元名"
+          },
+          "objective": {
+            "type": "string",
+            "description": "この単元で確認する理解目標"
+          },
+          "questions": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["id", "level", "stem", "options", "explanation"],
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "テスト全体で一意な問題ID（例: t1-q1）"
+                },
+                "level": {
+                  "type": "string",
+                  "enum": ["remember", "understand", "apply", "analyze"],
+                  "description": "認知レベル: remember(知識) / understand(理解) / apply(適用) / analyze(分析)"
+                },
+                "stem": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "問題文（インラインコード・コードブロック・$...$/$$...$$数式に対応）"
+                },
+                "options": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 5,
+                  "description": "選択肢（原則4択）。correct: true はちょうど1つ。誤答には misconception と feedback が必須。",
+                  "items": {
+                    "type": "object",
+                    "required": ["text", "correct"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "選択肢テキスト（コード・数式対応）"
+                      },
+                      "correct": {
+                        "type": "boolean",
+                        "description": "正解なら true、誤答なら false"
+                      },
+                      "misconception": {
+                        "type": "string",
+                        "description": "誤答時に必須: この選択肢を選ぶ受験者が抱えている具体的な誤解ラベル"
+                      },
+                      "feedback": {
+                        "type": "string",
+                        "description": "誤答時に必須: なぜ誤りか・どう理解し直すべきか（1〜2文）"
+                      }
+                    }
+                  }
+                },
+                "explanation": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "正解の根拠と全体の要点（1〜3文）"
+                },
+                "reviewHint": {
+                  "type": "string",
+                  "description": "復習すべき節・キーワード・具体例"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
