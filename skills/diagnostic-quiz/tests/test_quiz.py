@@ -8,7 +8,7 @@ from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL / "scripts"))
-from build_quiz import build_html  # noqa: E402
+from build_quiz import TEMPLATE, build_html, inline_script  # noqa: E402
 from validate_quiz import normalize_answer, validate_data  # noqa: E402
 
 EXAMPLE = json.loads((SKILL / "assets" / "example-quiz.json").read_text(encoding="utf-8"))
@@ -97,6 +97,23 @@ class BuildTest(unittest.TestCase):
         q(data, "git-1")["stem"] = "`</script><b>x</b>` はどれか"
         page = self.build(data)
         self.assertEqual(page.count("</script>"), page.count("<script"))
+
+    def test_app_script_is_inlined(self):
+        page = self.build(EXAMPLE)
+        self.assertIn("GENERATED FILE - DO NOT EDIT", page)
+        self.assertIn("window.__quizDebug", page)
+        self.assertNotIn("<!--__", page)
+
+    def test_template_has_no_app_code(self):
+        # The app lives in dev/quiz-ui/src/*.ts -> assets/quiz.js; editing template.html JS would be lost.
+        self.assertNotIn("__quizDebug", TEMPLATE.read_text(encoding="utf-8"))
+
+    def test_inline_script_escapes_close_tag(self):
+        html_ = inline_script('const s = "</SCRIPT><b>x</b>";')
+        self.assertEqual(html_.lower().count("</script"), 1)
+        self.assertTrue(html_.endswith("</script>"))
+        with self.assertRaises(ValueError):
+            inline_script('const s = "<!--";')
 
 
 if __name__ == "__main__":

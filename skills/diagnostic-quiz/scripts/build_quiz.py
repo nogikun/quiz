@@ -4,8 +4,9 @@
 Usage:
     python build_quiz.py path/to/quiz.json path/to/output.html
 
-Validates first and refuses to build on ERRORs. When the quiz contains $...$ math,
-KaTeX (JS, CSS and woff2 fonts) is inlined so the page renders math without network.
+Validates first and refuses to build on ERRORs. The app script (assets/quiz.js, generated from
+dev/quiz-ui/src/*.ts) is inlined. When the quiz contains $...$ math, KaTeX (JS, CSS and woff2
+fonts) is inlined too, so the page renders without network.
 """
 from __future__ import annotations
 
@@ -23,11 +24,22 @@ from validate_quiz import validate_data  # noqa: E402
 
 TEMPLATE = SKILL_DIR / "assets" / "template.html"
 KATEX_DIR = SKILL_DIR / "assets" / "vendor" / "katex"
+APP_JS = SKILL_DIR / "assets" / "quiz.js"
+PLACEHOLDERS = ("__QUIZ_DATA_JSON__", "__QUIZ_PAGE_TITLE__", "<!--__KATEX__-->", "<!--__QUIZ_APP_JS__-->")
 
 
 def safe_json_for_script(data: object) -> str:
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return raw.replace("</", "<\\/").replace("<!--", "<\\!--").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def inline_script(js: str) -> str:
+    """Wrap JS in <script> so the HTML parser cannot end the element early."""
+    if "<!--" in js:
+        # `<!--` inside a script switches the parser into escaped mode; no rewrite is safe in every JS context.
+        raise ValueError("インライン化する JS に `<!--` が含まれています。")
+    # `<\/script` means the same as `</script` inside JS strings, regexes and comments.
+    return "<script>" + re.sub(r"</(script)", r"<\\/\1", js, flags=re.IGNORECASE) + "</script>"
 
 
 def katex_inline() -> str:
@@ -42,8 +54,7 @@ def katex_inline() -> str:
     css = re.sub(r'src:url\((fonts/[^)]+\.woff2)\) format\("woff2"\)[^}]*\}', font_src, css)
     if "url(fonts/" in css:
         raise RuntimeError("katex.min.css に埋め込めなかったフォント参照が残っています。")
-    js = (KATEX_DIR / "katex.min.js").read_text(encoding="utf-8").replace("</script", "<\\/script")
-    return f"<style>{css}</style>\n<script>{js}</script>"
+    return f"<style>{css}</style>\n" + inline_script((KATEX_DIR / "katex.min.js").read_text(encoding="utf-8"))
 
 
 def build_html(quiz_path: Path, out_path: Path) -> int:
@@ -64,8 +75,11 @@ def build_html(quiz_path: Path, out_path: Path) -> int:
         print(f"検証エラーが {len(errors)} 件あるため、ビルドを中止しました。", file=sys.stderr)
         return 1
 
+    if not APP_JS.is_file():
+        print(f"ERROR: {APP_JS} がありません（開発者は `task build:ui` で生成する）。", file=sys.stderr)
+        return 2
     tpl = TEMPLATE.read_text(encoding="utf-8")
-    for ph in ("__QUIZ_DATA_JSON__", "__QUIZ_PAGE_TITLE__", "<!--__KATEX__-->"):
+    for ph in PLACEHOLDERS:
         if ph not in tpl:
             print(f"ERROR: template.html にプレースホルダー {ph} がありません。", file=sys.stderr)
             return 2
@@ -73,6 +87,7 @@ def build_html(quiz_path: Path, out_path: Path) -> int:
     rendered = (
         tpl.replace("__QUIZ_PAGE_TITLE__", title)
         .replace("<!--__KATEX__-->", katex_inline() if stats["has_math"] else "")
+        .replace("<!--__QUIZ_APP_JS__-->", inline_script(APP_JS.read_text(encoding="utf-8")))
         .replace("__QUIZ_DATA_JSON__", safe_json_for_script(data))
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)

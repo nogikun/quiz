@@ -1,5 +1,5 @@
 [tools]
-# node = "20.10"
+node = "22"  # dev/quiz-ui (TypeScript) のビルドだけで使う。スキル利用者には不要
 # python = "3.11"
 # uv = "0.9.5"
 

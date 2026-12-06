@@ -20,3 +20,58 @@ tasks:
       - mise install
       # - pipx install pre-commit
       # - pre-commit install
+  # =============================================================================
+  # diagnostic-quiz UI — TypeScript 正本 (dev/quiz-ui) → 同梱 JS (skills/.../assets/quiz.js)
+  # 利用者は Node 不要。ここは開発者だけが使う。
+  # =============================================================================
+  ui:install:
+    desc: dev/quiz-ui の開発依存 (typescript, esbuild) を入れる
+    dir: dev/quiz-ui
+    cmds:
+      - npm ci --no-fund --no-audit
+    status:
+      - test -d node_modules/esbuild
+      - test -d node_modules/typescript
+
+  build:ui:
+    desc: src/*.ts をバンドルして skills/diagnostic-quiz/assets/quiz.js を生成する
+    deps: [ui:install]
+    dir: dev/quiz-ui
+    cmds:
+      - node build.mjs
+
+  typecheck:
+    desc: dev/quiz-ui を tsc --noEmit (strict) で型検査する
+    deps: [ui:install]
+    dir: dev/quiz-ui
+    cmds:
+      - npx tsc --noEmit -p .
+
+  check:ui-sync:
+    desc: quiz.js が src/*.ts から再生成した内容と一致するか確かめる (書き込まない)
+    deps: [ui:install]
+    dir: dev/quiz-ui
+    cmds:
+      - node build.mjs --check
+
+  test:
+    desc: diagnostic-quiz の Python 単体テスト (標準ライブラリのみ)
+    dir: skills/diagnostic-quiz
+    cmds:
+      - python -m unittest discover -s tests
+
+  smoke:
+    desc: 見本の quiz から HTML を作り、ネット遮断のブラウザで動作確認する (OUT=出力先)
+    dir: skills/diagnostic-quiz
+    vars:
+      OUT: '{{.OUT | default "../diagnostic-quiz-workspace/build-tmp/example.html"}}'
+    cmds:
+      - python scripts/build_quiz.py assets/example-quiz.json "{{.OUT}}"
+      - uv run --with playwright python scripts/smoke_test.py "{{.OUT}}"
+
+  check:
+    desc: 型検査・同期確認・単体テストをまとめて実行する (コミット前)
+    cmds:
+      - task: typecheck
+      - task: check:ui-sync
+      - task: test

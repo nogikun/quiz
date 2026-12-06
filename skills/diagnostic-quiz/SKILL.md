@@ -96,6 +96,7 @@ uv run --with playwright python <skill>/scripts/smoke_test.py <dir>/index.html
 - `references/quiz-schema.json`: quiz.json の形
 - `assets/example-quiz.json`: 4形式・コード・数式の見本
 - `assets/template.html`: HTML のひな形（ビルドで中身を差し込む）
+- `assets/quiz.js`: 画面の動作。リポジトリの `dev/quiz-ui/src/*.ts` から生成したもので、直接編集しない。ビルドで HTML に埋め込まれるため、使うときに Node は要らない
 - `assets/vendor/katex/`: オフライン表示用の KaTeX（MIT ライセンス）
 - `scripts/validate_quiz.py`, `scripts/build_quiz.py`, `scripts/smoke_test.py`: 検証、ビルド、ブラウザ確認
 - `tests/test_quiz.py`: スクリプト自体のテスト（`python -m unittest discover -s tests`）

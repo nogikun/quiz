@@ -1,0 +1,15 @@
+{
+  "name": "diagnostic-quiz-ui",
+  "private": true,
+  "description": "TypeScript source of skills/diagnostic-quiz/assets/quiz.js (development only; the skill never needs Node).",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "check:sync": "node build.mjs --check",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}
