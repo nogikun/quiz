@@ -1,283 +1,342 @@
 #!/usr/bin/env python3
-"""Validate a diagnostic-quiz JSON file against quality and schema rules.
+"""Check a diagnostic-quiz JSON file for structural errors and weak diagnostic design.
 
 Usage:
     python validate_quiz.py path/to/quiz.json
 
-Exit code:
-    0 if no ERRORs (WARNs are allowed)
-    1 if one or more ERRORs exist
-    2 on CLI / I/O usage error
+ERROR = the quiz is broken or cannot diagnose anything; fix before building.
+WARN  = probably weakens the diagnosis; read it and fix it or consciously accept it.
+
+Exit code: 0 no ERRORs, 1 ERRORs found, 2 usage / file error.
 """
 from __future__ import annotations
 
 import json
-import random
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
-VALID_LEVELS = ("remember", "understand", "apply", "analyze")
-LEVEL_JA = {
-    "remember": "知識",
-    "understand": "理解",
-    "apply": "適用",
-    "analyze": "分析",
-}
+LEVELS = ("remember", "understand", "apply", "analyze")
+LEVEL_JA = {"remember": "知識", "understand": "理解", "apply": "適用", "analyze": "分析"}
+TYPES = ("single", "multiple", "order", "short")
+TYPE_JA = {"single": "1つ選ぶ", "multiple": "すべて選ぶ", "order": "並べ替え", "short": "記述"}
 
-ABSOLUTE_JA = re.compile(r"(常に|絶対に|すべて(?:の)?|一切|決して|のみ(?=[。、\s]|$))")
-ABSOLUTE_EN = re.compile(r"\b(always|never|all|none|only|every)\b", re.IGNORECASE)
+# Checked on text with code removed, case-sensitive: `None`, `--all` or `git log --all` are code, not hints.
+ABSOLUTE = re.compile(
+    r"(常に|絶対に|すべて(?:の)?|一切|決して|必ず|のみ(?=[。、\s]|$))"
+    r"|\b(always|never|all|none|only|every)\b"
+)
 ALL_OF_ABOVE = re.compile(
-    r"(上記(?:の)?すべて|すべて当てはまる|どれも当てはまらない|該当(?:するものは)?なし|\b(?:all|none)\s+of\s+the\s+above\b)",
+    r"(上記(?:の)?すべて|すべて当てはまる|どれも当てはまらない|該当(?:するものは)?なし"
+    r"|\b(?:all|none)\s+of\s+the\s+above\b)",
     re.IGNORECASE,
 )
+# Same patterns, applied in the same order (code first), as renderRich() in assets/template.html.
+CODE = re.compile(r"```[a-zA-Z0-9_+-]*\n[\s\S]*?```|`[^`\n]+`")
+INLINE_MATH = re.compile(r"\$(?!\s)([^$\n]+?)(?<!\s)\$")
+BLOCK_MATH = re.compile(r"\$\$([\s\S]+?)\$\$")
+# A LaTeX command written with ONE backslash in JSON turns into a control character:
+# "\frac" -> form feed, "\beta" -> backspace, "\to" -> tab, "\right" -> CR, "\neq" -> newline.
+BROKEN_ESCAPE = re.compile(r"[\x08\x0c]")
+MATH_SPAN = re.compile(r"\$\$[\s\S]+?\$\$|(?<!\$)\$(?!\$)[^$]+?\$")
+SWALLOWED_N = re.compile(r"\n(?:eq|abla|u|ot|otin|i|e|ewline)\b")
 
-TOP_ALLOWED = {"title", "subtitle", "source", "passingScore", "topics"}
-TOPIC_ALLOWED = {"id", "name", "objective", "questions"}
-QUESTION_ALLOWED = {"id", "level", "stem", "options", "explanation", "reviewHint"}
-OPTION_ALLOWED = {"text", "correct", "misconception", "feedback"}
+
+def has_math(value: str) -> bool:
+    plain = CODE.sub(" ", value)
+    return bool(BLOCK_MATH.search(plain) or INLINE_MATH.search(plain))
+
+ALLOWED = {
+    "root": {"title", "subtitle", "source", "passingScore", "topics"},
+    "topic": {"id", "name", "objective", "questions"},
+    "question": {"id", "type", "level", "stem", "explanation", "reviewHint",
+                 "options", "items", "traps", "answers", "placeholder"},
+    "option": {"text", "correct", "misconception", "feedback"},
+    "order_trap": {"first", "then", "misconception", "feedback"},
+    "short_trap": {"answers", "misconception", "feedback"},
+}
 
 
-def _is_non_empty_str(val: Any) -> bool:
+def normalize_answer(s: str) -> str:
+    """Must match norm() in assets/template.html."""
+    s = unicodedata.normalize("NFKC", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"[。.]$", "", s).strip()
+    return s.lower()
+
+
+def iter_strings(obj: Any):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from iter_strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from iter_strings(v)
+
+
+def _text(val: Any) -> bool:
     return isinstance(val, str) and bool(val.strip())
 
 
-def balanced_correct_positions(n: int, option_counts: list[int], seed: int = 20261206) -> list[int]:
-    """Generate balanced target positions with no streak longer than 2."""
-    rng = random.Random(seed)
-    counts = [0] * max(option_counts, default=4)
-    positions: list[int] = []
-    for i in range(n):
-        k = option_counts[i]
-        candidates = list(range(k))
-        if len(positions) >= 2 and positions[-1] == positions[-2]:
-            forbidden = positions[-1]
-            filtered = [c for c in candidates if c != forbidden]
-            if filtered:
-                candidates = filtered
-        min_count = min(counts[c] for c in candidates)
-        best = [c for c in candidates if counts[c] == min_count]
-        chosen = rng.choice(best)
-        positions.append(chosen)
-        counts[chosen] += 1
-    return positions
+class Report:
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+        self.warns: list[str] = []
+
+    def error(self, msg: str) -> None:
+        self.errors.append(msg)
+
+    def warn(self, msg: str) -> None:
+        self.warns.append(msg)
+
+    def unknown_keys(self, obj: dict, kind: str, tag: str) -> None:
+        extra = set(obj) - ALLOWED[kind]
+        if extra:
+            self.warn(f"{tag} 未知のキーがあります（無視されます）: {sorted(extra)}")
+
+
+def check_text_field(rep: Report, tag: str, name: str, value: Any) -> None:
+    if not isinstance(value, str):
+        return
+    hint = "JSON の中では LaTeX のバックスラッシュを2つ重ねてください（例: \"\\\\frac\", \"\\\\to\"）。"
+    if BROKEN_ESCAPE.search(value):
+        rep.error(f"{tag} {name} に制御文字があります。{hint}")
+    plain = CODE.sub(" ", value)
+    for m in MATH_SPAN.finditer(plain):
+        if re.search(r"[\t\r]", m.group(0)) or SWALLOWED_N.search(m.group(0)):
+            rep.error(f"{tag} {name} の数式 {m.group(0)!r} が壊れています。{hint}")
+
+
+def check_choice(rep: Report, q: dict, qtag: str, multi: bool) -> None:
+    options = q.get("options")
+    lo, hi = (4, 6) if multi else (3, 5)
+    if not isinstance(options, list) or not (lo <= len(options) <= hi):
+        rep.error(f"{qtag} options は {lo}〜{hi} 件の配列が必要です。")
+        return
+    if not multi and len(options) != 4:
+        rep.warn(f"{qtag} 選択肢が {len(options)} 件です（原則4択）。")
+
+    seen: set[str] = set()
+    correct_lens: list[int] = []
+    wrong_lens: list[int] = []
+    for i, opt in enumerate(options, start=1):
+        otag = f"{qtag} option[{i}]"
+        if not isinstance(opt, dict):
+            rep.error(f"{otag} がオブジェクトではありません。")
+            continue
+        rep.unknown_keys(opt, "option", otag)
+        text = opt.get("text")
+        if not _text(text):
+            rep.error(f"{otag} text が空です。")
+            continue
+        check_text_field(rep, otag, "text", text)
+        key = normalize_answer(text)
+        if key in seen:
+            rep.error(f"{otag} 同じ内容の選択肢があります: {text!r}")
+        seen.add(key)
+        correct = opt.get("correct")
+        if not isinstance(correct, bool):
+            rep.error(f"{otag} correct は true/false で指定してください。")
+            continue
+        (correct_lens if correct else wrong_lens).append(len(text.strip()))
+        # single: a wrong option reveals a misconception when chosen.
+        # multiple: every option reveals one when answered wrongly (picked if wrong, skipped if right).
+        if multi or not correct:
+            for f in ("misconception", "feedback"):
+                if not _text(opt.get(f)):
+                    what = "誤答" if not correct else "正解（選び漏れたとき用）"
+                    rep.error(f"{otag} {what}の選択肢に {f} がありません。")
+        check_text_field(rep, otag, "feedback", opt.get("feedback"))
+        if ALL_OF_ABOVE.search(text):
+            rep.warn(f"{otag} 「上記すべて／該当なし」系の選択肢は診断に使えません: {text!r}")
+        if ABSOLUTE.search(CODE.sub(" ", text)):
+            rep.warn(f"{otag} 極端な語（常に・必ず・のみ等）は正誤のヒントになりやすい: {text!r}")
+
+    if multi:
+        if not correct_lens or not wrong_lens:
+            rep.error(f"{qtag} multiple には正解と誤答の両方が必要です（正解 {len(correct_lens)} 件）。")
+        elif len(correct_lens) == 1:
+            rep.warn(f"{qtag} multiple なのに正解が1つだけです。意図的でなければ single にしてください。")
+    else:
+        if len(correct_lens) != 1:
+            rep.error(f"{qtag} single の正解（correct: true）はちょうど1つ必要です（{len(correct_lens)} 件）。")
+        elif wrong_lens:
+            avg = sum(wrong_lens) / len(wrong_lens)
+            if correct_lens[0] > avg * 1.6 and correct_lens[0] - avg > 20:
+                rep.warn(f"{qtag} 正解だけ長すぎます（正解 {correct_lens[0]} 字、誤答平均 {avg:.0f} 字）。"
+                         "長さで正解が分かってしまいます。")
+
+
+def check_order(rep: Report, q: dict, qtag: str) -> None:
+    items = q.get("items")
+    if not isinstance(items, list) or not (3 <= len(items) <= 7) or not all(_text(x) for x in items):
+        rep.error(f"{qtag} order の items は空でない文字列を3〜7件、正しい順に並べてください。")
+        return
+    if len({normalize_answer(x) for x in items}) != len(items):
+        rep.error(f"{qtag} items に同じ内容の要素があります。")
+    for i, x in enumerate(items):
+        check_text_field(rep, qtag, f"items[{i}]", x)
+    traps = q.get("traps")
+    if not isinstance(traps, list) or not traps:
+        rep.error(f"{qtag} order には traps（よくある並べ間違いと誤解）が1件以上必要です。"
+                  "無いと、間違えても何を誤解したか分かりません。")
+        return
+    for k, t in enumerate(traps, start=1):
+        ttag = f"{qtag} traps[{k}]"
+        if not isinstance(t, dict):
+            rep.error(f"{ttag} がオブジェクトではありません。")
+            continue
+        rep.unknown_keys(t, "order_trap", ttag)
+        first, then = t.get("first"), t.get("then")
+        valid = all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v < len(items) for v in (first, then))
+        if not valid:
+            rep.error(f"{ttag} first / then は items の添字（0〜{len(items) - 1}）で指定してください。")
+        elif first <= then:
+            rep.error(f"{ttag} first={first} を then={then} より先に置くのは正しい順序です。"
+                      "trap には「後に来るべき要素（大きい添字）を先に置く」間違いを書きます。")
+        for f in ("misconception", "feedback"):
+            if not _text(t.get(f)):
+                rep.error(f"{ttag} {f} がありません。")
+
+
+def check_short(rep: Report, q: dict, qtag: str) -> None:
+    answers = q.get("answers")
+    if not isinstance(answers, list) or not answers or not all(_text(a) for a in answers):
+        rep.error(f"{qtag} short の answers に正解として受け付ける文字列を1件以上書いてください。")
+        return
+    accepted = {normalize_answer(a) for a in answers}
+    if any(len(a) > 40 for a in accepted):
+        rep.warn(f"{qtag} 正解が長すぎます。記述は完全一致で採点するので、語句や数値で答えられる問いにしてください。")
+    traps = q.get("traps")
+    if not traps:
+        rep.warn(f"{qtag} short に traps（よくある誤答と誤解）がありません。誤答がすべて「未分類」になります。")
+        return
+    if not isinstance(traps, list):
+        rep.error(f"{qtag} traps は配列にしてください。")
+        return
+    for k, t in enumerate(traps, start=1):
+        ttag = f"{qtag} traps[{k}]"
+        if not isinstance(t, dict):
+            rep.error(f"{ttag} がオブジェクトではありません。")
+            continue
+        rep.unknown_keys(t, "short_trap", ttag)
+        tans = t.get("answers")
+        if not isinstance(tans, list) or not tans or not all(_text(a) for a in tans):
+            rep.error(f"{ttag} answers（この誤解のときに出る回答）を1件以上書いてください。")
+        else:
+            overlap = accepted & {normalize_answer(a) for a in tans}
+            if overlap:
+                rep.error(f"{ttag} 正解と同じ回答が誤答に入っています: {sorted(overlap)}")
+        for f in ("misconception", "feedback"):
+            if not _text(t.get(f)):
+                rep.error(f"{ttag} {f} がありません。")
 
 
 def validate_data(data: Any) -> tuple[list[str], list[str], dict[str, Any]]:
-    errors: list[str] = []
-    warns: list[str] = []
-    stats: dict[str, Any] = {
-        "topic_count": 0,
-        "question_count": 0,
-        "levels": {lvl: 0 for lvl in VALID_LEVELS},
-        "position_dist": {},
-        "max_streak": 0,
-    }
-
+    rep = Report()
+    stats: dict[str, Any] = {"topics": 0, "questions": 0,
+                             "levels": dict.fromkeys(LEVELS, 0), "types": dict.fromkeys(TYPES, 0),
+                             "misconceptions": 0, "has_math": False}
     if not isinstance(data, dict):
-        errors.append("ルートはJSONオブジェクトである必要があります。")
-        return errors, warns, stats
-
-    extra_top = set(data.keys()) - TOP_ALLOWED
-    if extra_top:
-        warns.append(f"ルートに未知のキーがあります: {sorted(extra_top)}")
-
-    if not _is_non_empty_str(data.get("title")):
-        errors.append("title は空でない文字列が必須です。")
-
+        rep.error("ルートは JSON オブジェクトにしてください。")
+        return rep.errors, rep.warns, stats
+    rep.unknown_keys(data, "root", "[root]")
+    if not _text(data.get("title")):
+        rep.error("title（テスト名）が必要です。")
     ps = data.get("passingScore", 80)
-    if not isinstance(ps, int) or isinstance(ps, bool) or not (1 <= ps <= 100):
-        errors.append(f"passingScore は 1〜100 の整数である必要があります: {ps!r}")
-
+    if not isinstance(ps, int) or isinstance(ps, bool) or not 1 <= ps <= 100:
+        rep.error(f"passingScore は 1〜100 の整数にしてください: {ps!r}")
     topics = data.get("topics")
     if not isinstance(topics, list) or not topics:
-        errors.append("topics は1件以上の配列である必要があります。")
-        return errors, warns, stats
+        rep.error("topics（単元）を1件以上書いてください。")
+        return rep.errors, rep.warns, stats
 
-    stats["topic_count"] = len(topics)
     topic_ids: set[str] = set()
-    question_ids: set[str] = set()
-    option_counts: list[int] = []
-    per_topic_counts: list[tuple[str, int]] = []
-
-    for t_idx, topic in enumerate(topics, start=1):
+    q_ids: set[str] = set()
+    labels: set[str] = set()
+    per_topic: list[tuple[str, int]] = []
+    stats["topics"] = len(topics)
+    for t_i, topic in enumerate(topics, start=1):
         if not isinstance(topic, dict):
-            errors.append(f"topics[{t_idx}] がオブジェクトではありません。")
+            rep.error(f"topics[{t_i}] がオブジェクトではありません。")
             continue
-
-        extra_t = set(topic.keys()) - TOPIC_ALLOWED
-        if extra_t:
-            warns.append(f"topics[{t_idx}] に未知のキーがあります: {sorted(extra_t)}")
-
+        tname = topic.get("name") if _text(topic.get("name")) else f"topics[{t_i}]"
+        rep.unknown_keys(topic, "topic", f"[{tname}]")
         tid = topic.get("id")
-        tname = topic.get("name")
-        t_label = f"topic:{tid or t_idx}"
-
-        if not _is_non_empty_str(tid):
-            errors.append(f"[{t_label}] id が空または文字列ではありません。")
+        if not _text(tid):
+            rep.error(f"[{tname}] id が必要です。")
         elif tid in topic_ids:
-            errors.append(f"[{t_label}] 単元 id '{tid}' が重複しています。")
+            rep.error(f"[{tname}] 単元 id '{tid}' が重複しています。")
         else:
             topic_ids.add(tid)
-
-        if not _is_non_empty_str(tname):
-            errors.append(f"[{t_label}] name が空または文字列ではありません。")
-            tname = t_label
-
+        if not _text(topic.get("name")):
+            rep.error(f"[{tname}] name（単元名）が必要です。")
         questions = topic.get("questions")
         if not isinstance(questions, list) or not questions:
-            errors.append(f"[{tname}] questions は1件以上の配列である必要があります。")
+            rep.error(f"[{tname}] questions を1件以上書いてください。")
             continue
+        per_topic.append((tname, len(questions)))
 
-        per_topic_counts.append((tname, len(questions)))
-
-        for q_idx, q in enumerate(questions, start=1):
+        for q_i, q in enumerate(questions, start=1):
             if not isinstance(q, dict):
-                errors.append(f"[{tname} #{q_idx}] 問題がオブジェクトではありません。")
+                rep.error(f"[{tname} #{q_i}] 問題がオブジェクトではありません。")
                 continue
-
             qid = q.get("id")
-            qtag = f"[{tname} / {qid or f'#{q_idx}'}]"
-
-            extra_q = set(q.keys()) - QUESTION_ALLOWED
-            if extra_q:
-                warns.append(f"{qtag} 未知のキーがあります: {sorted(extra_q)}")
-
-            if not _is_non_empty_str(qid):
-                errors.append(f"{qtag} id が空または文字列ではありません。")
-            elif qid in question_ids:
-                errors.append(f"{qtag} 問題 id '{qid}' が重複しています。")
+            qtag = f"[{tname} / {qid or f'#{q_i}'}]"
+            rep.unknown_keys(q, "question", qtag)
+            if not _text(qid):
+                rep.error(f"{qtag} id が必要です。")
+            elif qid in q_ids:
+                rep.error(f"{qtag} 問題 id '{qid}' が重複しています。")
             else:
-                question_ids.add(qid)
-
+                q_ids.add(qid)
+            qtype = q.get("type", "single")
+            if qtype not in TYPES:
+                rep.error(f"{qtag} type は {TYPES} のどれかにしてください: {qtype!r}")
+                continue
+            stats["types"][qtype] += 1
             level = q.get("level")
-            if level not in VALID_LEVELS:
-                errors.append(f"{qtag} level は {VALID_LEVELS} のいずれかである必要があります: {level!r}")
+            if level not in LEVELS:
+                rep.error(f"{qtag} level は {LEVELS} のどれかにしてください: {level!r}")
             else:
                 stats["levels"][level] += 1
+            for f, label in (("stem", "問題文"), ("explanation", "解説"), ("reviewHint", "復習ポイント")):
+                if not _text(q.get(f)):
+                    rep.error(f"{qtag} {f}（{label}）が必要です。")
+                check_text_field(rep, qtag, f, q.get(f))
 
-            if not _is_non_empty_str(q.get("stem")):
-                errors.append(f"{qtag} stem（問題文）が空です。")
-
-            if not _is_non_empty_str(q.get("explanation")):
-                errors.append(f"{qtag} explanation（全体解説）が空です。")
-
-            if not _is_non_empty_str(q.get("reviewHint")):
-                warns.append(f"{qtag} reviewHint（復習ポイント）が未設定です。")
-
-            options = q.get("options")
-            if not isinstance(options, list) or not (3 <= len(options) <= 5):
-                errors.append(f"{qtag} options は3〜5件の配列である必要があります。")
-                continue
-
-            if len(options) != 4:
-                warns.append(f"{qtag} 選択肢数が {len(options)} 件です（原則4択を推奨）。")
-
-            option_counts.append(len(options))
-            correct_indices: list[int] = []
-            seen_texts: set[str] = set()
-            opt_lengths: list[tuple[int, bool]] = []
-
-            for o_idx, opt in enumerate(options, start=1):
-                if not isinstance(opt, dict):
-                    errors.append(f"{qtag} option[{o_idx}] がオブジェクトではありません。")
-                    continue
-
-                extra_o = set(opt.keys()) - OPTION_ALLOWED
-                if extra_o:
-                    warns.append(f"{qtag} option[{o_idx}] に未知のキーがあります: {sorted(extra_o)}")
-
-                text = opt.get("text")
-                is_correct = opt.get("correct")
-
-                if not _is_non_empty_str(text):
-                    errors.append(f"{qtag} option[{o_idx}] の text が空です。")
-                    continue
-
-                norm = re.sub(r"\s+", " ", text.strip()).lower()
-                if norm in seen_texts:
-                    errors.append(f"{qtag} 重複する選択肢があります: {text!r}")
-                seen_texts.add(norm)
-
-                if not isinstance(is_correct, bool):
-                    errors.append(f"{qtag} option[{o_idx}] の correct は真偽値である必要があります。")
-                    continue
-
-                opt_lengths.append((len(text.strip()), is_correct))
-
-                if is_correct:
-                    correct_indices.append(o_idx)
-                else:
-                    if not _is_non_empty_str(opt.get("misconception")):
-                        errors.append(f"{qtag} 誤答 option[{o_idx}] に misconception（誤解ラベル）がありません。")
-                    if not _is_non_empty_str(opt.get("feedback")):
-                        errors.append(f"{qtag} 誤答 option[{o_idx}] に feedback（誤解の解説）がありません。")
-
-                if ALL_OF_ABOVE.search(text):
-                    warns.append(f"{qtag} option[{o_idx}] に「上記すべて／該当なし」系表現があります: {text!r}")
-                if ABSOLUTE_JA.search(text) or ABSOLUTE_EN.search(text):
-                    warns.append(f"{qtag} option[{o_idx}] に極端な語句があります（ヒントになりやすい）: {text!r}")
-
-            if len(correct_indices) != 1:
-                errors.append(f"{qtag} 正解（correct: true）はちょうど1件必要ですが、{len(correct_indices)} 件あります。")
+            if qtype in ("single", "multiple"):
+                check_choice(rep, q, qtag, multi=qtype == "multiple")
+                labels |= {o.get("misconception") for o in q.get("options") or [] if isinstance(o, dict) and _text(o.get("misconception"))}
+            elif qtype == "order":
+                check_order(rep, q, qtag)
+                labels |= {t.get("misconception") for t in q.get("traps") or [] if isinstance(t, dict) and _text(t.get("misconception"))}
             else:
-                corr_lens = [ln for ln, c in opt_lengths if c]
-                dist_lens = [ln for ln, c in opt_lengths if not c]
-                if corr_lens and dist_lens:
-                    avg_dist = sum(dist_lens) / len(dist_lens)
-                    if corr_lens[0] > avg_dist * 1.6 and (corr_lens[0] - avg_dist) > 20:
-                        warns.append(
-                            f"{qtag} 正解選択肢だけ長すぎます（正解 {corr_lens[0]} 文字 vs 誤答平均 {avg_dist:.0f} 文字）。"
-                        )
+                check_short(rep, q, qtag)
+                labels |= {t.get("misconception") for t in q.get("traps") or [] if isinstance(t, dict) and _text(t.get("misconception"))}
+            stats["questions"] += 1
 
-            stats["question_count"] += 1
+    stats["misconceptions"] = len(labels)
+    stats["has_math"] = any(has_math(s) for s in iter_strings(data))
 
-    total = stats["question_count"]
-    if total > 0:
+    total = stats["questions"]
+    if total:
         rem = stats["levels"]["remember"]
-        rem_ratio = rem / total
         if rem == total:
-            errors.append("全問が remember（知識）のみです。理解・適用・分析の問題を含めてください。")
-        elif rem_ratio > 0.40:
-            warns.append(f"remember（知識）の比率が高すぎます（{rem}/{total} = {rem_ratio*100:.0f}%、目安30%以下）。")
-
-        higher = stats["levels"]["apply"] + stats["levels"]["analyze"]
-        if total >= 4 and higher == 0:
-            warns.append("apply（適用）および analyze（分析）の問題が0問です。実践的な理解を測る問題を追加してください。")
-
+            rep.error("全問が remember（知識）です。用語を知っているだけで解けるテストは理解度を診断できません。")
+        elif rem / total > 0.4:
+            rep.warn(f"remember（知識）が {rem}/{total} 問です（目安 30% 以下）。")
+        if total >= 4 and stats["levels"]["apply"] + stats["levels"]["analyze"] == 0:
+            rep.warn("apply / analyze の問題がありません。当てはめや判断ができるかを測れません。")
         if total >= 4:
-            for tname, cnt in per_topic_counts:
-                if cnt < 2:
-                    warns.append(f"単元「{tname}」の問題数が {cnt} 問のみです（単元診断のため2問以上を推奨）。")
-
-        if option_counts and not errors:
-            positions = balanced_correct_positions(len(option_counts), option_counts)
-            letters = "ABCDE"
-            dist: dict[str, int] = {}
-            for p in positions:
-                key = letters[p]
-                dist[key] = dist.get(key, 0) + 1
-            max_run = 1
-            run = 1
-            for i in range(1, len(positions)):
-                if positions[i] == positions[i - 1]:
-                    run += 1
-                    max_run = max(max_run, run)
-                else:
-                    run = 1
-            stats["position_dist"] = dict(sorted(dist.items()))
-            stats["max_streak"] = max_run
-            if max_run > 2:
-                errors.append(f"バランスシャッフル検証で正解位置が {max_run} 連続しました（内部エラー）。")
-
-    return errors, warns, stats
-
-
-def validate_file(path: Path) -> tuple[list[str], list[str], dict[str, Any]]:
-    raw = path.read_text(encoding="utf-8")
-    data = json.loads(raw)
-    return validate_data(data)
+            for name, n in per_topic:
+                if n < 2:
+                    rep.warn(f"単元「{name}」が {n} 問だけです。1問では偶然と弱点を区別できません（2問以上推奨）。")
+    return rep.errors, rep.warns, stats
 
 
 def main(argv: list[str]) -> int:
@@ -286,24 +345,21 @@ def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("Usage: python validate_quiz.py path/to/quiz.json", file=sys.stderr)
         return 2
-
     path = Path(argv[1])
     if not path.is_file():
         print(f"ERROR: ファイルが見つかりません: {path}", file=sys.stderr)
         return 2
-
     try:
-        errors, warns, stats = validate_file(path)
+        data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        print(f"ERROR: JSON構文エラー: {exc}", file=sys.stderr)
+        print(f"ERROR: JSON 構文エラー: {exc}", file=sys.stderr)
         return 1
-
+    errors, warns, s = validate_data(data)
     print(f"Validated: {path}")
-    print(f"  単元数: {stats['topic_count']}  問題数: {stats['question_count']}")
-    lvl_summary = " / ".join(f"{LEVEL_JA[k]}:{stats['levels'][k]}" for k in VALID_LEVELS)
-    print(f"  認知レベル: {lvl_summary}")
-    if stats["position_dist"]:
-        print(f"  シャッフル分布例: {stats['position_dist']} (最大連続: {stats['max_streak']})")
+    print(f"  単元 {s['topics']} / 問題 {s['questions']} / 誤解ラベル {s['misconceptions']} 種類"
+          f" / 数式 {'あり' if s['has_math'] else 'なし'}")
+    print("  認知レベル: " + " / ".join(f"{LEVEL_JA[k]} {v}" for k, v in s["levels"].items()))
+    print("  形式: " + " / ".join(f"{TYPE_JA[k]} {v}" for k, v in s["types"].items() if v))
     for w in warns:
         print(f"  WARN  {w}")
     for e in errors:
